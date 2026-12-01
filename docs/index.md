@@ -69,8 +69,9 @@ profiles = gsc.calculate_series([
 - [Coming from coords2sans](guide/coords2sans.md): the names that changed.
 - [API reference](api/calculator.md): every public class and function.
 - [Examples](https://github.com/SasView/SincCity/tree/master/examples):
-  eight runnable scripts, from a PDB file in vacuum to contrast series run in
-  worker processes and a structure factor for an ellipsoid, with the
+  nine runnable scripts, from a PDB file in vacuum to contrast series run in
+  worker processes, a structure factor for an ellipsoid and a 40 000-point
+  particle with the pyAUSAXS kernel, with the
   structure files they read.
 
 ## Licence

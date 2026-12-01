@@ -30,13 +30,16 @@ plot = [
 sasdata = [
     "sasdata>=0.8",
 ]
+ausaxs = [
+    "pyausaxs>=1.3.8",
+]
 docs = [
     "mkdocs>=1.6,<2",
     "mkdocs-material>=9.6",
     "mkdocstrings[python]>=1.0",
 ]
 dev = [
-    "sinccity[plot,sasdata]",
+    "sinccity[plot,sasdata,ausaxs]",
     "pytest>=7.0",
     "ruff>=0.14",
 ]
