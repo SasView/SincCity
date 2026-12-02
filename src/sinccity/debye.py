@@ -17,12 +17,15 @@ v·v kept apart, so another solvent costs only the sinc sums:
   on a lattice and fast for large grids.
 - ``spectrum_histogram``: pairs counted by distance in bins of a given width,
   for any point set (coords2sans's pass).
+- ``spectrum_ausaxs``: the same histogram for one solvent, counted by the
+  multithreaded C++ pair loop of the optional pyAUSAXS package.
 - ``spectrum_radial``: each point's distance from a centre, the squared
   orientation-averaged amplitude ⟨A⟩², exact only for spherically symmetric
   structures (SasView's ``is_avg``). Its ``amplitude`` is the ⟨F(q)⟩ that
   β(q) = ⟨F⟩² / D(q) needs, exact for any structure.
 """
 
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -38,6 +41,13 @@ HISTOGRAM_BLOCK_PAIRS = 1_000_000
 #: count, not a memory budget: at the cap the transforms, the lag key and the
 #: inverse-FFT temporaries peak near 400 MB (measured: 380 MiB for a 100³ grid).
 LATTICE_MAX_CELLS = 8_000_000
+
+#: The oldest pyAUSAXS whose histogram of weighted arrays has been checked here.
+AUSAXS_MIN_VERSION = (1, 3, 8)
+
+#: pyAUSAXS counts pairs in single precision: the absolute error of its D(q)
+#: is near 1e-8 of (Σ|w|)² (measured near a match point), allowed for tenfold.
+AUSAXS_PRECISION = 1e-7
 
 
 class CalculationInterrupted(Exception):
@@ -284,3 +294,94 @@ def spectrum_radial(xyz, b, v, centre) -> DistanceSpectrum:
     """
     r = np.linalg.norm(np.asarray(xyz, dtype=float) - np.asarray(centre, dtype=float), axis=1)
     return DistanceSpectrum(r, np.array([b, v], dtype=float), squared=True)
+
+
+def _pyausaxs():
+    """The pyausaxs module, if a version this module was checked against is installed.
+
+    Raises:
+        ImportError: If pyAUSAXS is missing or older than ``AUSAXS_MIN_VERSION``.
+    """
+    advice = 'pip install "sinccity[ausaxs]"'
+    try:
+        import pyausaxs
+    except ImportError as exc:
+        raise ImportError(f"kernel='ausaxs' needs pyAUSAXS: {advice}") from exc
+    found = getattr(pyausaxs, '__version__', '0')
+    if tuple(int(part) for part in re.findall(r'\d+', found)[:3]) < AUSAXS_MIN_VERSION:
+        wanted = '.'.join(map(str, AUSAXS_MIN_VERSION))
+        raise ImportError(f"kernel='ausaxs' needs pyAUSAXS >= {wanted}, found {found}: {advice}")
+    return pyausaxs
+
+
+def ausaxs_available() -> bool:
+    """Whether ``spectrum_ausaxs`` can run: pyAUSAXS is installed and recent enough."""
+    try:
+        _pyausaxs()
+    except ImportError:
+        return False
+    return True
+
+
+def spectrum_ausaxs(
+    xyz,
+    w,
+    bin_width: float,
+    *,
+    progress: Callable[[float], bool | None] | None = None,
+) -> DistanceSpectrum:
+    r"""The spectrum of all pairs by distance for one solvent, counted by pyAUSAXS.
+
+    pyAUSAXS (``pip install "sinccity[ausaxs]"``) counts the pair weights
+    $w_j w_k$ in multithreaded C++, a hundred or more times faster than
+    ``spectrum_histogram``; the sums over q stay here, with an exact sinc.
+
+    Its histogram holds one weight per point, so the weights are the
+    contrasts $w = b - \rho v$ of one solvent and the spectrum holds only
+    $bb$ (as $ww$): its ``debye`` gives the same D(q) at any ``rho``, and
+    another solvent needs another pass. The three components could come from
+    three passes, but pyAUSAXS counts in single precision, and near a match
+    point $D$ is a small difference of those components: tested, that is a
+    thousand times less accurate than counting $w$ itself.
+
+    Pairs are rounded to the nearest bin, as in ``spectrum_histogram``, and
+    each bin sits at the mean distance of its pairs, so the phase error of a
+    pair is at most q·bin/2. The single precision limits D(q) to about
+    ``AUSAXS_PRECISION`` × (Σ|w|)²: where D(q) is not well above that, at
+    low q near zero net contrast, use ``spectrum_histogram``.
+
+    The bin width and the weighted-bin option are pyAUSAXS settings, global
+    to the process; they are set for the pass and restored afterwards.
+
+    Args:
+        xyz: Positions, shape (N, 3), Å.
+        w: Contrast weights $b - \rho v$, shape (N,), Å.
+        bin_width: Bin width, Å.
+        progress: Called with 1.0 after the pass, which cannot itself be
+            stopped. A return value of True raises ``CalculationInterrupted``.
+
+    Raises:
+        ImportError: If pyAUSAXS is missing or too old.
+    """
+    ausaxs = _pyausaxs()
+    xyz = np.asarray(xyz, dtype=float)
+    xyz = xyz - xyz.mean(axis=0)
+    x, y, z = (np.ascontiguousarray(column) for column in xyz.T)
+    w = np.ascontiguousarray(w, dtype=float)
+
+    settings = ausaxs.settings
+    saved = {name: settings.get(name) for name in ('bin_width', 'weighted_bins')}
+    try:
+        settings.set('bin_width', repr(float(bin_width)))
+        settings.set('weighted_bins', 'false')  # 'auto' may turn them on, and they are slower
+        r, counts = ausaxs.create_molecule(x, y, z, w).distance_histogram_raw()
+    finally:
+        settings.set('bin_width', repr(float(saved['bin_width'])))
+        settings.set(
+            'weighted_bins', getattr(saved['weighted_bins'], 'value', saved['weighted_bins'])
+        )
+    if progress is not None and progress(1.0):
+        raise CalculationInterrupted('pyAUSAXS pass stopped by the progress callback.')
+    counts = np.asarray(counts, dtype=float)
+    zero = np.zeros(counts.size)
+    return _occupied(np.asarray(r, dtype=float), np.array([counts, zero, zero]))

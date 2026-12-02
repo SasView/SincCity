@@ -24,13 +24,16 @@ returns a sasdata `Data1D` that `IQuana.set_data` can ingest.
 ```bash
 pip install -e .                  # numpy and periodictable only
 pip install -e ".[plot,sasdata]"  # plus plotly (plots) and sasdata (Data1D output)
+pip install -e ".[ausaxs]"        # plus pyAUSAXS, for kernel='ausaxs' on large structures
 ```
 
 The required dependencies are `numpy` and `periodictable` (scattering lengths
-and densities of atoms). Two extras are optional: `plot` installs `plotly`,
-which `plot_points` and `plot_profile` need, and `sasdata` installs `sasdata`,
-which `to_data1d` needs. Without them those calls raise an `ImportError` that
-names the extra.
+and densities of atoms). Three extras are optional: `plot` installs `plotly`,
+which `plot_points` and `plot_profile` need, `sasdata` installs `sasdata`,
+which `to_data1d` needs, and `ausaxs` installs
+[pyAUSAXS](https://github.com/AUSAXS/pyAUSAXS) (LGPL-3.0), whose C++ pair
+loop `kernel='ausaxs'` uses. Without them those calls raise an `ImportError`
+that names the extra.
 
 ## Usage
 
@@ -132,13 +135,13 @@ for the assumptions and the rules for nan points.
 
 ## Examples
 
-[`examples/`](examples/) holds eight runnable scripts, each checked against
+[`examples/`](examples/) holds nine runnable scripts, each checked against
 an analytic result where one exists: C60 from a PDB file, contrast matching
 of a core-shell particle of SLD pixels, a CTA micelle from a GROMACS frame in
 four contrasts, a hexahedral VTK mesh, structures built from arrays, size
 polydispersity with CSV and `Data1D` output, settings records replayed in
-worker processes, and β(q) with a hard-sphere structure factor for an
-ellipsoid. See [`examples/README.md`](examples/README.md).
+worker processes, β(q) with a hard-sphere structure factor for an
+ellipsoid, and a 40 000-point contrast series with `kernel='ausaxs'`. See [`examples/README.md`](examples/README.md).
 
 ```bash
 python examples/02_core_shell_contrast.py
@@ -225,6 +228,7 @@ coords2sans.
   |---|---|---|---|
   | `'lattice'` | FFT autocorrelation of the pixel grid | yes | well under a second for 10⁵ pixels |
   | `'histogram'` | pairs counted by distance, then one sum per q over the occupied distances | to about 1e-4 | about 2 s for 11 000 atoms, N² |
+  | `'ausaxs'` | the same histogram, counted by pyAUSAXS's multithreaded C++ (optional) | to about 1e-4, but see below near a match point | about 1 s for 50 000 points, 30 s for 200 000, N² |
   | `'average'` | ⟨A⟩²: each point's distance from the bounding-box centre | only for spherically symmetric structures | linear in N |
   | `'pairs'` | every pair at every q | to the last digit | 2–3 s for 4 000 points, 25 s for 8 000 |
 
@@ -237,6 +241,15 @@ coords2sans.
   `'average'` reproduces SasView's `is_avg=True` and suits round aggregates
   above about 10⁵ atoms. `calculate(progress=...)` can report progress or
   stop the pair passes of `'histogram'` and `'pairs'`.
+  `'ausaxs'` (`pip install "sinccity[ausaxs]"`) counts the histogram's pairs
+  in pyAUSAXS's multithreaded C++, a hundred or more times faster, for
+  large off-lattice structures. It counts one solvent's contrasts, so each
+  `sld_solvent` is its own pass, and it counts in single precision, which
+  bounds the error of D(q) by about 1e-7 (Σ|w|)². Where that bound passes
+  1e-4 of D(q), a warning note gives the q range, and `'histogram'` is the one
+  to use there. Near zero net contrast that is low q, where the error is real;
+  in other solvents it can be a few points at high q, where the bound is
+  worst-case and the true error is about a hundred times smaller.
   The amplitudes of `'average'` are taken about the bounding-box centre, as
   SasView's `transform_center` does; for a lopsided aggregate the centre of
   scattering length would be more natural, and the profile's note records
@@ -248,7 +261,8 @@ coords2sans.
   spectrum, so the calculator keeps the last one and a new `sld_solvent`,
   `scale`, `background` or `normalisation_volume` costs only the sums over
   q. A new structure, deuteration, kernel, a finer bin or a change of which
-  points match the solvent repeats the pair pass.
+  points match the solvent repeats the pair pass, and so does any new
+  `sld_solvent` for `'ausaxs'`.
 - **The curve is theory.** `profile.to_data1d()` returns a `Data1D` with no
   dI and no dQ, with `qmin`, `qmax` and an empty `mask` set. A fit of it
   should state its weighting and resolution explicitly; pass

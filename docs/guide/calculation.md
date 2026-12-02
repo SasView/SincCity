@@ -48,7 +48,7 @@ I(q) = \mathrm{scale} \cdot 10^8 \, \frac{\sum_f n_f f^6 D(f q)}{V_\mathrm{norm}
 $$
 
 with $V$ the volume of the points that scatter and the shares $n_f$ adding up
-to 1, so `scale` stays a volume fraction. The lattice, histogram and average
+to 1, so `scale` stays a volume fraction. The lattice, histogram, ausaxs and average
 kernels evaluate their one distance spectrum at $f q$ for every size, which costs only the sums over q; `'pairs'` repeats the
 whole pair sum per size and warns. The automatic histogram bin and the
 cell-size warning use the largest factor, `1 + size_pd_nsigma * size_pd`.
@@ -68,6 +68,7 @@ records it.
 |---|---|---|---|
 | `'lattice'` | FFT autocorrelation of the pixel grid | yes | well under a second for 10⁵ pixels |
 | `'histogram'` | pairs counted by distance, then one sum per q over the occupied distances | to about 1e-4 | about 2 s for 11 000 atoms, N² |
+| `'ausaxs'` | the same histogram, counted by pyAUSAXS's multithreaded C++ (optional) | to about 1e-4, but see below near a match point | about 1 s for 50 000 points, 30 s for 200 000, N² |
 | `'average'` | ⟨A⟩²: each point's distance from the bounding-box centre | only for spherically symmetric structures | linear in N |
 | `'pairs'` | every pair at every q | to the last digit | 2–3 s for 4 000 points, 25 s for 8 000 |
 
@@ -90,6 +91,30 @@ the origin SasView's `transform_center` uses, so the two agree. For a
 lopsided aggregate the centre of scattering length would be the more natural
 origin, and the result depends on the choice; the profile's note records the
 centre used, in Å.
+
+`'ausaxs'` needs pyAUSAXS 1.3.8 or later (`pip install "sinccity[ausaxs]"`,
+LGPL-3.0, wheels for Windows, Linux and macOS); `set_params(kernel='ausaxs')`
+without it raises an `ImportError`. It counts the same pairs into the same
+bins as `'histogram'`, a hundred or more times faster: on 19 threads
+0.4–1.5 s for 50 000 points against 86 s, and 25–35 s for 200 000. The sums
+over q, polydispersity, β(q) and the settings record (which adds the
+pyAUSAXS version) work as for `'histogram'`. Two things differ:
+
+- pyAUSAXS's histogram holds one weight per point, so the kernel counts the
+  contrasts $w = b - \rho v$ of one solvent: a new `sld_solvent` costs a new
+  pass, and a contrast series makes one pass per solvent.
+- pyAUSAXS counts in single precision, which leaves an error in D(q) of up
+  to about $10^{-7} (\sum_j |w_j|)^2$ (`sinccity.debye.AUSAXS_PRECISION`;
+  measured near $10^{-8}$), so the relative error is at most that bound over
+  D(q). Where that passes $10^{-4}$, a warning note gives the q range and the
+  largest bound; use `'histogram'` for those q. Near a match point that is low
+  q, where the error is real, and β is nan where the bound passes 10 %. In
+  other solvents the note can name a few q at high q: the bound is
+  worst-case, and there the true error is about a hundred times smaller.
+
+`calculate(progress=...)` is called after the pyAUSAXS pass but cannot stop
+it. pyAUSAXS's `bin_width` and `weighted_bins` settings are global to the
+process; the kernel sets them for its pass and restores them.
 
 `'lattice'` zero-pads the grid to $2n - 1$ cells per axis and refuses grids
 above 8 million padded cells (`sinccity.debye.LATTICE_MAX_CELLS`); `'auto'`
@@ -205,10 +230,12 @@ size is a copy blown up about the centre.
 β is a ratio, so it is unreliable wherever D(q) is small against its error:
 at the minima of P(q), and at low q near zero net contrast. β is nan where
 D(q) is below 10 times an estimate of that error, and a warning note gives
-how many points and their q range. For `'histogram'` the estimate is the
+how many points and their q range. For `'histogram'` and `'ausaxs'` the estimate is the
 largest phase error of a pair, $q f_\mathrm{max} \cdot \mathrm{bin} / 2$,
 times $\sum_j w_j^2$, the pair weights summed in quadrature; for the exact
-kernels it is a round-off allowance of $10^{-10} (\sum_j |w_j|)^2$. The
+kernels it is a round-off allowance of $10^{-10} (\sum_j |w_j|)^2$; for
+`'ausaxs'` it is never below its single-precision floor,
+$10^{-7} (\sum_j |w_j|)^2$. The
 quadrature sum assumes the rounding errors of different pairs are
 independent, which holds for atoms from a simulation; a structure with many
 pairs at exactly one distance, such as a lattice forced through

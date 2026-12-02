@@ -21,6 +21,7 @@ ignores.
 | [`06_polydispersity_and_export.py`](06_polydispersity_and_export.py) | A size distribution, and output | `core_shell_sphere.sld` | `size_pd` filling in the form-factor minimum, CSV, a sasdata `Data1D` with uncertainties; `--plot` overlays the curves |
 | [`07_settings_and_workers.py`](07_settings_and_workers.py) | Reproducible tasks in other processes | `micelle.gro` | `get_settings(root=)` saved as JSON, `from_settings(root=)` in two `spawn` worker processes that split a series |
 | [`08_beta_structure_factor.py`](08_beta_structure_factor.py) | A structure factor for a particle that is not a sphere | none | `set_params(beta=True)` on a pixel ellipsoid, β against the continuum ellipsoid, a Percus–Yevick hard-sphere S(q) through `with_structure_factor`, `normalisation_volume` for the number density, β about two centres; `--plot` draws the curves and β |
+| [`09_large_structures_ausaxs.py`](09_large_structures_ausaxs.py) | Large off-lattice structures | none | `kernel='ausaxs'` (needs `pip install "sinccity[ausaxs]"`; the script exits quietly without it) against `'histogram'` and its speed, a contrast series of 40 000 points against the core-shell form factor, the single-precision note at a match point |
 
 The three synthetic files (`core_shell_sphere.sld`, `micelle.gro`,
 `rod_hexahedra.vtk`) are written by

@@ -21,10 +21,13 @@ from ._base import (
 )
 from ._console import ANGSTROM, CUBIC_ANGSTROM, INVERSE_ANGSTROM, OK, SLD_UNIT, emit, logger
 from .debye import (
+    AUSAXS_PRECISION,
     LATTICE_MAX_CELLS,
     CalculationInterrupted,
+    _pyausaxs,
     debye_pairs,
     lattice_cells,
+    spectrum_ausaxs,
     spectrum_histogram,
     spectrum_lattice,
     spectrum_radial,
@@ -44,8 +47,21 @@ LARGE_PAIR_LOOP = 20_000
 #: 6 min at 130 000 atoms).
 LARGE_HISTOGRAM = 100_000
 
+#: Above this many active points the pyAUSAXS pass warns about run time (about
+#: 30 s per pass at 200 000 points).
+LARGE_AUSAXS = 300_000
+
+#: The accuracy the binned kernels are documented to, relative to D(q). The
+#: ausaxs kernel warns where its single-precision bound passes it; the bound is
+#: worst-case, so far from a match point it can also flag high q, where the
+#: true error is about a hundred times smaller.
+BINNED_ACCURACY = 1e-4
+
 #: The ``kernel`` choices; ``'auto'`` is lattice when possible, else histogram.
-KERNELS = ('auto', 'lattice', 'histogram', 'average', 'pairs')
+KERNELS = ('auto', 'lattice', 'histogram', 'ausaxs', 'average', 'pairs')
+
+#: The kernels that count pairs in bins of ``histogram_bin``.
+BINNED_KERNELS = ('histogram', 'ausaxs')
 
 #: The largest histogram bin, Å (coords2sans's, validated to 1e-4 up to q = 0.2 1/Å).
 HISTOGRAM_BIN_MAX = 0.01
@@ -108,6 +124,8 @@ def _check_param(name: str, value: Any) -> Any:
     if name == 'kernel':
         if value not in KERNELS:
             raise ValueError(f'kernel must be one of {", ".join(KERNELS)}, got {value!r}.')
+        if value == 'ausaxs':
+            _pyausaxs()  # an ImportError now, not at calculate()
         return value
     if name == 'beta':
         if not isinstance(value, (bool, np.bool_)):
@@ -254,9 +272,10 @@ class ScatteringProfile:
             Å³; nan when nothing scatters and no volume was set.
         normalisation: ``'active-volume'`` (the default) or ``'explicit'``.
         n_zero_contrast: Points whose SLD equals the solvent's.
-        method: Kernel used: ``'lattice'``, ``'histogram'``, ``'average'``,
-            ``'pairs'``, or ``'none'`` when nothing scatters.
-        histogram_bin: The histogram bin used, Å; None for other kernels.
+        method: Kernel used: ``'lattice'``, ``'histogram'``, ``'ausaxs'``,
+            ``'average'``, ``'pairs'``, or ``'none'`` when nothing scatters.
+        histogram_bin: The bin used by ``'histogram'`` or ``'ausaxs'``, Å;
+            None for other kernels.
         n_sizes: Number of size factors summed (1 without polydispersity).
         label: The curve's name; the structure file's name unless given.
         deuterated: The residue names whose hydrogens counted as D.
@@ -529,7 +548,8 @@ class GenericScatteringCalculator:
     lattice, histogram and average kernels first build a distance spectrum
     that does not depend on the solvent; the last one is kept, so a change of
     ``sld_solvent``, ``scale``, ``background`` or ``normalisation_volume``
-    costs only the sums over q.
+    costs only the sums over q. The ausaxs kernel's spectrum is that of one
+    solvent, so for it a change of ``sld_solvent`` costs a new pass.
 
     With ``beta=True`` the profile also holds the orientation-averaged
     amplitude ⟨F(q)⟩ and β(q) = ⟨F⟩² / ⟨F²⟩, so that a structure factor can
@@ -548,7 +568,8 @@ class GenericScatteringCalculator:
         self._q_args: dict[str, Any] | None = dict(DEFAULT_Q_GRID)
         self._q = _q_grid(**DEFAULT_Q_GRID)
         self._params: dict[str, Any] = dict(DEFAULT_PARAMS)
-        # (structure, deuterated, kernel, active mask, bin, spectrum) of the last pair pass
+        # (structure, deuterated, kernel, solvent, active mask, bin, spectrum) of the
+        # last pair pass; the solvent only for 'ausaxs', whose spectrum holds one
         self._cache: tuple | None = None
         if isinstance(structure, Structure):
             self.set_structure(structure)
@@ -664,12 +685,17 @@ class GenericScatteringCalculator:
                 for pixels on a lattice whose padded grid fits, else
                 ``'histogram'``. ``'lattice'``: FFT autocorrelation, exact.
                 ``'histogram'``: pairs counted by distance, exact to about
-                1e-4. ``'average'``: the squared orientation-averaged amplitude
+                1e-4. ``'ausaxs'``: the same histogram counted by the optional
+                pyAUSAXS package (``pip install "sinccity[ausaxs]"``), a hundred
+                or more times faster, one pass per solvent, in single
+                precision: at low q near zero net contrast its error can pass
+                1e-4, and a note gives where.
+                ``'average'``: the squared orientation-averaged amplitude
                 about the bounding-box centre (SasView's choice; the profile's
                 note gives it), exact only for spherically symmetric
                 structures, with time linear in the points.
                 ``'pairs'``: every pair at every q, exact to the last digit.
-            histogram_bin: Bin width of the histogram kernel, Å, or ``'auto'``
+            histogram_bin: Bin width of the histogram and ausaxs kernels, Å, or ``'auto'``
                 for ``min(0.01, 1e-3 / (q_max * f_max))``, f_max the largest
                 size factor.
             size_pd: Relative standard deviation of the size of the whole
@@ -761,8 +787,8 @@ class GenericScatteringCalculator:
         Each entry is ``{'label': ..., 'params': {...}}``: ``set_params`` keys
         that override the current parameters for that entry only. Every entry
         is checked before anything runs. Entries run grouped by deuteration
-        and kernel, so the pair pass runs once per group, and come back in the
-        order given. A series is plain JSON, so ``get_settings()`` plus a series
+        and kernel, so the pair pass runs once per group (once per solvent for
+        ``'ausaxs'``), and come back in the order given. A series is plain JSON, so ``get_settings()`` plus a series
         is a task another process runs with
         ``from_settings(settings).calculate_series(series)``.
 
@@ -805,7 +831,10 @@ class GenericScatteringCalculator:
 
         def group(index: int) -> tuple:
             p = entries[index][1]
-            return p['deuterated'], p['kernel'], self._bin_width(p)  # finer bins first
+            # an 'ausaxs' spectrum holds one solvent, so its entries are grouped by solvent
+            # before bin; within a group, finer bins first, so the coarser ones reuse them
+            solvent = p['sld_solvent'] if p['kernel'] == 'ausaxs' else 0.0
+            return p['deuterated'], p['kernel'], solvent, self._bin_width(p)
 
         def overall(done: int):
             """The progress callback of one entry, reporting the fraction of the series."""
@@ -868,7 +897,7 @@ class GenericScatteringCalculator:
             intensity = p['scale'] * 1e8 * debye / v_norm + p['background']
             if centre is not None:
                 amplitude, beta = self._beta(
-                    structure, sld, active, centre, debye, bin_width, progress, notes
+                    structure, sld, active, centre, debye, method, bin_width, progress, notes
                 )
 
         summary = {
@@ -1036,21 +1065,48 @@ class GenericScatteringCalculator:
                 'info',
             )
         spectrum, bin_width = self._spectrum(kernel, structure, sld, active, report, notes)
-        return over_sizes(lambda i, f: spectrum.debye(f * q, rho)), bin_width
+        debye = over_sizes(lambda i, f: spectrum.debye(f * q, rho))
+        if kernel == 'ausaxs':
+            weight = (sld[active] - rho) * structure.volume[active]
+            floor = self._ausaxs_floor(weight, factors, shares)
+            # floor / D(q) bounds the relative error; compared without dividing by D near 0
+            low = debye * BINNED_ACCURACY < floor
+            if low.any():
+                with np.errstate(divide='ignore'):  # a D(q) of exactly 0 bounds nothing: inf
+                    largest = floor / np.abs(debye[low]).min()
+                _note(
+                    notes,
+                    "kernel='ausaxs' counts pairs in single precision, which bounds the error "
+                    f'of D(q) by {AUSAXS_PRECISION:g} (sum |w|)^2. At {int(low.sum())} of '
+                    f'{q.size} q values, from {q[low][0]:.4g} to {q[low][-1]:.4g} 1/Ang, that '
+                    f'bound is more than {BINNED_ACCURACY:g} of D(q) (at most {largest:.3g}; '
+                    'near a match point, at a deep minimum, or at high q, where the bound is '
+                    'loose); '
+                    f"kernel='histogram' is good to about {BINNED_ACCURACY:g} there.",
+                )
+        return debye, bin_width
+
+    @staticmethod
+    def _ausaxs_floor(weight, factors, shares) -> float:
+        """The single-precision error of pyAUSAXS in D(q), summed over the sizes."""
+        return AUSAXS_PRECISION * np.abs(weight).sum() ** 2 * np.sum(shares * factors**6)
 
     def _spectrum(self, kernel, structure, sld, active, progress, notes):
         """The distance spectrum of the *active* points, and the histogram bin it has.
 
         The cached spectrum is reused when it still applies, a cached histogram
-        with a finer bin than the one needed included.
+        with a finer bin than the one needed included. The ``'ausaxs'``
+        spectrum holds one solvent's contrasts, so it applies to that solvent only.
         """
         deuterated = self._params['deuterated']
-        bin_width = self._bin_width(self._params) if kernel == 'histogram' else None
+        rho = self._params['sld_solvent'] * 1e-6
+        solvent = rho if kernel == 'ausaxs' else None
+        bin_width = self._bin_width(self._params) if kernel in BINNED_KERNELS else None
         if self._cache is not None:
-            c_structure, c_deuterated, c_kernel, c_active, c_bin, spectrum = self._cache
+            c_structure, c_deuterated, c_kernel, c_solvent, c_active, c_bin, spectrum = self._cache
             if (
                 c_structure is structure
-                and (c_deuterated, c_kernel) == (deuterated, kernel)
+                and (c_deuterated, c_kernel, c_solvent) == (deuterated, kernel, solvent)
                 and np.array_equal(c_active, active)
                 and (bin_width is None or c_bin <= bin_width)
             ):
@@ -1068,12 +1124,21 @@ class GenericScatteringCalculator:
                 _note(
                     notes,
                     f'{xyz.shape[0]} scattering points: the histogram pass scales as N^2 and may '
-                    "take minutes; kernel='average' suits round aggregates.",
+                    "take minutes; kernel='ausaxs' counts the same pairs a hundred or more times "
+                    "faster, and kernel='average' suits round aggregates.",
                 )
             spectrum = spectrum_histogram(xyz, b, volume, bin_width, progress=progress)
+        elif kernel == 'ausaxs':
+            if xyz.shape[0] > LARGE_AUSAXS:
+                _note(
+                    notes,
+                    f'{xyz.shape[0]} scattering points: the pyAUSAXS pass scales as N^2 and may '
+                    "take minutes; kernel='average' suits round aggregates.",
+                )
+            spectrum = spectrum_ausaxs(xyz, b - rho * volume, bin_width, progress=progress)
         else:
             spectrum = spectrum_radial(xyz, b, volume, structure.centre)
-        self._cache = (structure, deuterated, kernel, active, bin_width, spectrum)
+        self._cache = (structure, deuterated, kernel, solvent, active, bin_width, spectrum)
         return spectrum, bin_width
 
     @staticmethod
@@ -1111,12 +1176,13 @@ class GenericScatteringCalculator:
             )
         return centre
 
-    def _beta(self, structure, sld, active, centre, debye, bin_width, progress, notes):
+    def _beta(self, structure, sld, active, centre, debye, kernel, bin_width, progress, notes):
         """The amplitude about *centre* summed over the sizes, and β = amplitude² / *debye*.
 
         β is nan where *debye* is below ``BETA_NOISE_FACTOR`` times its
         estimated error: for the histogram the largest phase error of a pair
-        times Σ w² (the pair weights in quadrature), otherwise round-off.
+        times Σ w² (the pair weights in quadrature), otherwise round-off;
+        for ``'ausaxs'`` never below its single-precision floor.
         *progress* is called with 1.0 after each size.
         """
         p, q = self._params, self._q
@@ -1137,6 +1203,8 @@ class GenericScatteringCalculator:
             noise = BETA_ROUNDOFF * np.abs(w).sum() ** 2 * sixth
         else:
             noise = q * factors.max() * bin_width / 2 * np.sum(w**2) * sixth
+        if kernel == 'ausaxs':
+            noise = np.maximum(noise, self._ausaxs_floor(w, factors, shares))
         reliable = debye >= BETA_NOISE_FACTOR * noise
         beta = np.full(q.size, np.nan)
         beta[reliable] = amplitude[reliable] ** 2 / debye[reliable]
@@ -1263,6 +1331,8 @@ class GenericScatteringCalculator:
                 **{name: package_version(name) for name in ('numpy', 'periodictable')},
             },
         }
+        if params['kernel'] == 'ausaxs':
+            settings['versions']['pyausaxs'] = package_version('pyausaxs')
         if not replayable and structure.source != 'in-memory':
             settings['derived_from'] = source
         return settings
