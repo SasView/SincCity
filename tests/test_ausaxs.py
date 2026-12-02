@@ -159,6 +159,18 @@ class TestTheCalculator:
         for profile, expected in zip(profiles, reference.calculate_series(series)):
             assert np.allclose(profile.intensity, expected.intensity, rtol=1e-10)
 
+    def test_a_series_groups_by_solvent_before_bin(self, fake):
+        calc = quiet_calculator(C60)
+        calc.set_params(kernel='ausaxs')
+        series = [
+            {'params': {'sld_solvent': rho, 'histogram_bin': bin_width}}
+            for bin_width in (0.004, 0.002)
+            for rho in (-0.56, 6.36)
+        ]
+        profiles = calc.calculate_series(series)
+        assert fake.passes == 2  # the finer bin of each solvent serves its coarser one
+        assert [p.histogram_bin for p in profiles] == [0.002] * 4
+
     def test_the_settings_record_the_pyausaxs_version(self, fake):
         calc = quiet_calculator(C60)
         assert 'pyausaxs' not in calc.get_settings()['versions']
@@ -176,6 +188,16 @@ class TestTheCalculator:
         with pytest.warns(UserWarning, match="kernel='ausaxs' counts pairs in single precision"):
             profile = calc.calculate()
         assert np.isnan(profile.beta[0])  # D at low q is below the floor, so beta is blanked
+        # the note counts every q where the bound passes the 1e-4 the kernel is documented to
+        floor = (
+            sinccity.debye.AUSAXS_PRECISION * np.abs((cloud.sld - match) * cloud.volume).sum() ** 2
+        )
+        debye = profile.intensity * profile.normalisation_volume / 1e8
+        note = next(n for n in profile.notes if 'single precision' in n)
+        low = int(np.sum(debye * 1e-4 < floor))
+        assert low > int(np.sum(np.isnan(profile.beta))) > 0  # wider than where beta is blanked
+        assert f'At {low} of 20 q values' in note
+        assert f'(at most {floor / np.abs(debye[debye * 1e-4 < floor]).min():.3g};' in note
         calc.set_params(sld_solvent=match * 1e6 + 3.0)
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter('always')

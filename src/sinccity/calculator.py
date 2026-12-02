@@ -47,9 +47,15 @@ LARGE_PAIR_LOOP = 20_000
 #: 6 min at 130 000 atoms).
 LARGE_HISTOGRAM = 100_000
 
-#: Above this many active points the pyAUSAXS passes warn about run time (about
-#: 30 s for each of the three passes at 200 000 points).
+#: Above this many active points the pyAUSAXS pass warns about run time (about
+#: 30 s per pass at 200 000 points).
 LARGE_AUSAXS = 300_000
+
+#: The accuracy the binned kernels are documented to, relative to D(q). The
+#: ausaxs kernel warns where its single-precision bound passes it; the bound is
+#: worst-case, so far from a match point it can also flag high q, where the
+#: true error is about a hundred times smaller.
+BINNED_ACCURACY = 1e-4
 
 #: The ``kernel`` choices; ``'auto'`` is lattice when possible, else histogram.
 KERNELS = ('auto', 'lattice', 'histogram', 'ausaxs', 'average', 'pairs')
@@ -682,8 +688,8 @@ class GenericScatteringCalculator:
                 1e-4. ``'ausaxs'``: the same histogram counted by the optional
                 pyAUSAXS package (``pip install "sinccity[ausaxs]"``), a hundred
                 or more times faster, one pass per solvent, in single
-                precision: where D(q) falls below about 1e-6 of (Σ|w|)², at
-                low q near zero net contrast, a note says so.
+                precision: at low q near zero net contrast its error can pass
+                1e-4, and a note gives where.
                 ``'average'``: the squared orientation-averaged amplitude
                 about the bounding-box centre (SasView's choice; the profile's
                 note gives it), exact only for spherically symmetric
@@ -825,9 +831,10 @@ class GenericScatteringCalculator:
 
         def group(index: int) -> tuple:
             p = entries[index][1]
-            # finer bins first; 'ausaxs' passes once per solvent, so its solvents stay together
+            # an 'ausaxs' spectrum holds one solvent, so its entries are grouped by solvent
+            # before bin; within a group, finer bins first, so the coarser ones reuse them
             solvent = p['sld_solvent'] if p['kernel'] == 'ausaxs' else 0.0
-            return p['deuterated'], p['kernel'], self._bin_width(p), solvent
+            return p['deuterated'], p['kernel'], solvent, self._bin_width(p)
 
         def overall(done: int):
             """The progress callback of one entry, reporting the fraction of the series."""
@@ -1061,16 +1068,21 @@ class GenericScatteringCalculator:
         debye = over_sizes(lambda i, f: spectrum.debye(f * q, rho))
         if kernel == 'ausaxs':
             weight = (sld[active] - rho) * structure.volume[active]
-            low = debye < BETA_NOISE_FACTOR * self._ausaxs_floor(weight, factors, shares)
+            floor = self._ausaxs_floor(weight, factors, shares)
+            # floor / D(q) bounds the relative error; compared without dividing by D near 0
+            low = debye * BINNED_ACCURACY < floor
             if low.any():
+                with np.errstate(divide='ignore'):  # a D(q) of exactly 0 bounds nothing: inf
+                    largest = floor / np.abs(debye[low]).min()
                 _note(
                     notes,
-                    "kernel='ausaxs' counts pairs in single precision, good to about "
-                    f'{AUSAXS_PRECISION:g} of (sum |w|)^2; at {int(low.sum())} of {q.size} q '
-                    f'values, from {q[low][0]:.4g} to {q[low][-1]:.4g} 1/Ang, D(q) is below '
-                    f'{BETA_NOISE_FACTOR:g} times that (near a match point, or a deep minimum) '
-                    "and may be off by 10% or more; kernel='histogram' is good to about 1e-4 "
-                    'there.',
+                    "kernel='ausaxs' counts pairs in single precision, which bounds the error "
+                    f'of D(q) by {AUSAXS_PRECISION:g} (sum |w|)^2. At {int(low.sum())} of '
+                    f'{q.size} q values, from {q[low][0]:.4g} to {q[low][-1]:.4g} 1/Ang, that '
+                    f'bound is more than {BINNED_ACCURACY:g} of D(q) (at most {largest:.3g}; '
+                    'near a match point, at a deep minimum, or at high q, where the bound is '
+                    'loose); '
+                    f"kernel='histogram' is good to about {BINNED_ACCURACY:g} there.",
                 )
         return debye, bin_width
 

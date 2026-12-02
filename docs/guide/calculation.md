@@ -105,9 +105,12 @@ pyAUSAXS version) work as for `'histogram'`. Two things differ:
   pass, and a contrast series makes one pass per solvent.
 - pyAUSAXS counts in single precision, which leaves an error in D(q) of up
   to about $10^{-7} (\sum_j |w_j|)^2$ (`sinccity.debye.AUSAXS_PRECISION`;
-  measured near $10^{-8}$). Where D(q) is below ten times that, at low q
-  near zero net contrast, a warning note gives the q range, and β is nan
-  there. Use `'histogram'` for those q.
+  measured near $10^{-8}$), so the relative error is at most that bound over
+  D(q). Where that passes $10^{-4}$, a warning note gives the q range and the
+  largest bound; use `'histogram'` for those q. Near a match point that is low
+  q, where the error is real, and β is nan where the bound passes 10 %. In
+  other solvents the note can name a few q at high q: the bound is
+  worst-case, and there the true error is about a hundred times smaller.
 
 `calculate(progress=...)` is called after the pyAUSAXS pass but cannot stop
 it. pyAUSAXS's `bin_width` and `weighted_bins` settings are global to the

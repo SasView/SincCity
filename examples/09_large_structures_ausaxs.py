@@ -21,6 +21,7 @@ import numpy as np
 
 import sinccity
 from sinccity import GenericScatteringCalculator, Structure
+from sinccity.calculator import BINNED_ACCURACY
 from sinccity.debye import AUSAXS_PRECISION, ausaxs_available
 
 sinccity.set_verbosity('quiet')
@@ -103,8 +104,9 @@ for (label, sld), profile in zip(solvents.items(), profiles):
 # ----------------------------------------------------------------------------
 
 # In the solvent that matches the mean SLD, D(q) vanishes as q -> 0. pyAUSAXS
-# is good to AUSAXS_PRECISION * (sum |w|)^2 in D(q), so where D(q) is below
-# ten times that the kernel notes it; the float64 histogram is the reference.
+# is good to AUSAXS_PRECISION * (sum |w|)^2 in D(q), so where that bound is
+# more than BINNED_ACCURACY (1e-4) of D(q) the kernel notes it, and every other
+# q is good to 1e-4. The float64 histogram is the reference.
 cloud = small.structure
 match = float((cloud.sld * cloud.volume).sum() / cloud.volume.sum()) * 1e6
 small.set_q(np.geomspace(1e-4, 0.2, 40))
@@ -114,12 +116,13 @@ for kernel in ('histogram', 'ausaxs'):
     small.set_params(kernel=kernel)
     curves[kernel] = small.calculate()
 notes = [n for n in curves['ausaxs'].notes if 'single precision' in n]  # also a warning
+assert notes, 'the kernel notes the q values where its bound is large'
 
 floor = AUSAXS_PRECISION * np.abs((cloud.sld - match * 1e-6) * cloud.volume).sum() ** 2
 to_debye = curves['histogram'].normalisation_volume / 1e8  # I(q) -> D(q) at scale 1
 debye = curves['histogram'].intensity * to_debye
 error = np.abs(curves['ausaxs'].intensity * to_debye - debye)
-flagged = debye < 10 * floor
+flagged = debye * BINNED_ACCURACY < floor
 print(f'\nAt the match point ({match:.4g} 1e-6/Ang^2) the kernel notes {flagged.sum()} q values:')
 print(f'  {notes[0][:100]}...')
 print(f'  largest error in D(q), of the floor:          {error.max() / floor:.2f}')
@@ -129,5 +132,6 @@ print(
 print(
     f'  largest relative error at the other q:        {np.max(error / debye, where=~flagged, initial=0):.1e}'
 )
-assert notes and flagged.any(), 'the kernel notes the q values below its floor'
+assert flagged.any(), 'the match point leaves q values below the floor'
 assert error.max() <= floor, 'the error stays within the stated floor at every q'
+assert np.all((error <= BINNED_ACCURACY * debye) | flagged), 'q without a note are good to 1e-4'

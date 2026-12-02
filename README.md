@@ -244,9 +244,12 @@ coords2sans.
   `'ausaxs'` (`pip install "sinccity[ausaxs]"`) counts the histogram's pairs
   in pyAUSAXS's multithreaded C++, a hundred or more times faster, for
   large off-lattice structures. It counts one solvent's contrasts, so each
-  `sld_solvent` is its own pass, and it counts in single precision: where
-  D(q) falls below about 1e-6 of (Σ|w|)², at low q near zero net contrast,
-  a warning note gives the q range and `'histogram'` is the one to use.
+  `sld_solvent` is its own pass, and it counts in single precision, which
+  bounds the error of D(q) by about 1e-7 (Σ|w|)². Where that bound passes
+  1e-4 of D(q), a warning note gives the q range, and `'histogram'` is the one
+  to use there. Near zero net contrast that is low q, where the error is real;
+  in other solvents it can be a few points at high q, where the bound is
+  worst-case and the true error is about a hundred times smaller.
   The amplitudes of `'average'` are taken about the bounding-box centre, as
   SasView's `transform_center` does; for a lopsided aggregate the centre of
   scattering length would be more natural, and the profile's note records
